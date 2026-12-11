@@ -156,8 +156,9 @@ const registerMessageHandlers = (socket, io) => {
 
       const recipientUserId = otherMember.user_id;
       let deliveredMessage = result.message;
+      const recipientPresence = await presenceService.getPresence(recipientUserId);
 
-      if ( await presenceService.getPresence(recipientUserId)) {
+      if (recipientPresence.isOnline) {
         const deliveryResult = await deliveryService.markMessageDelivered({
           messageId: result.message.id,
           recipientUserId
