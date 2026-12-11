@@ -1,97 +1,56 @@
+const redisClient = require('../config/redis');
+
 class TypingService {
-  constructor({ defaultTimeoutMs = 3000 } = {}) {
+  constructor({ defaultTimeoutMs = 3000, redis = redisClient } = {}) {
     this.defaultTimeoutMs = defaultTimeoutMs;
-    this.conversations = new Map();
+    this.redis = redis;
+    this.timers = new Map();
     this.socketIndex = new Map();
   }
 
-  getConversationEntry(conversationId) {
-    return this.conversations.get(conversationId) || null;
+  getKey(conversationId) {
+    return `conversation:${conversationId}:typing`;
   }
 
-  ensureConversationEntry(conversationId) {
-    const existingEntry = this.getConversationEntry(conversationId);
-
-    if (existingEntry) {
-      return existingEntry;
-    }
-
-    const newEntry = new Map();
-    this.conversations.set(conversationId, newEntry);
-    return newEntry;
+  clearTimer(socketId, conversationId) {
+    const timerKey = `${socketId}:${conversationId}`;
+    const timer = this.timers.get(timerKey);
+    if (timer) clearTimeout(timer);
+    this.timers.delete(timerKey);
   }
 
-  ensureUserEntry(conversationId, userId) {
-    const conversationEntry = this.ensureConversationEntry(conversationId);
-    const existingUserEntry = conversationEntry.get(userId);
-
-    if (existingUserEntry) {
-      return existingUserEntry;
-    }
-
-    const newUserEntry = {
-      socketIds: new Set(),
-      timers: new Map(),
-      startedAt: null,
-      lastActivityAt: null
-    };
-
-    conversationEntry.set(userId, newUserEntry);
-    return newUserEntry;
-  }
-
-  indexSocket(socketId, conversationId, userId) {
-    if (!this.socketIndex.has(socketId)) {
-      this.socketIndex.set(socketId, new Map());
-    }
-
-    this.socketIndex.get(socketId).set(conversationId, userId);
-  }
-
-  unindexSocket(socketId, conversationId) {
-    const socketConversationMap = this.socketIndex.get(socketId);
-
-    if (!socketConversationMap) {
-      return;
-    }
-
-    socketConversationMap.delete(conversationId);
-
-    if (socketConversationMap.size === 0) {
-      this.socketIndex.delete(socketId);
+  async cleanup(conversationId, now = Date.now()) {
+    const key = this.getKey(conversationId);
+    const expiredSocketIds = await this.redis.zRangeByScore(key, 0, now);
+    if (expiredSocketIds.length > 0) {
+      await this.redis.multi()
+        .zRem(key, expiredSocketIds)
+        .hDel(`${key}:users`, expiredSocketIds)
+        .exec();
     }
   }
 
-  cleanupConversationIfEmpty(conversationId) {
-    const conversationEntry = this.getConversationEntry(conversationId);
+  async createSnapshot(conversationId) {
+    const key = this.getKey(conversationId);
+    await this.cleanup(conversationId);
+    const socketIds = await this.redis.zRange(key, 0, -1);
+    const userIds = socketIds.length > 0
+      ? await this.redis.hmGet(`${key}:users`, socketIds)
+      : [];
+    const users = new Map();
 
-    if (conversationEntry && conversationEntry.size === 0) {
-      this.conversations.delete(conversationId);
-    }
-  }
+    socketIds.forEach((socketId, index) => {
+      const userId = userIds[index];
+      if (!userId) return;
+      const entry = users.get(userId) || { count: 0 };
+      entry.count += 1;
+      users.set(userId, entry);
+    });
 
-  createSnapshot(conversationId) {
-    const conversationEntry = this.getConversationEntry(conversationId);
-    const activeTypingUsers = [];
-
-    if (!conversationEntry) {
-      return {
-        conversationId,
-        activeTypingUsers,
-        activeTypingUsersCount: 0
-      };
-    }
-
-    for (const [userId, userEntry] of conversationEntry.entries()) {
-      if (userEntry.socketIds.size > 0) {
-        activeTypingUsers.push({
-          userId,
-          activeConnectionsCount: userEntry.socketIds.size,
-          startedAt: userEntry.startedAt ? userEntry.startedAt.toISOString() : null,
-          lastActivityAt: userEntry.lastActivityAt ? userEntry.lastActivityAt.toISOString() : null
-        });
-      }
-    }
+    const activeTypingUsers = Array.from(users.entries()).map(([userId, entry]) => ({
+      userId,
+      activeConnectionsCount: entry.count
+    }));
 
     return {
       conversationId,
@@ -100,119 +59,83 @@ class TypingService {
     };
   }
 
-  clearTimer(userEntry, socketId) {
-    const timer = userEntry.timers.get(socketId);
+  async startTyping({ conversationId, userId, socketId, timeoutMs, onTimeout }) {
+    const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : this.defaultTimeoutMs;
+    const key = this.getKey(conversationId);
+    const wasTyping = (await this.redis.zScore(key, socketId)) !== null;
+    const expiresAt = Date.now() + effectiveTimeoutMs;
 
-    if (timer) {
-      clearTimeout(timer);
-      userEntry.timers.delete(socketId);
-    }
-  }
+    await this.cleanup(conversationId);
+    await this.redis.multi()
+      .zAdd(key, { score: expiresAt, value: socketId })
+      .hSet(`${key}:users`, socketId, userId)
+      .exec();
 
-  startTyping({ conversationId, userId, socketId, timeoutMs, onTimeout, occurredAt = new Date() }) {
-    const userEntry = this.ensureUserEntry(conversationId, userId);
-    const wasTyping = userEntry.socketIds.size > 0;
-    const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : this.defaultTimeoutMs;
-
-    userEntry.socketIds.add(socketId);
-    userEntry.startedAt = userEntry.startedAt || occurredAt;
-    userEntry.lastActivityAt = occurredAt;
-
-    this.clearTimer(userEntry, socketId);
-
-    const timer = setTimeout(() => {
-      const result = this.stopTyping({
+    this.clearTimer(socketId, conversationId);
+    const timer = setTimeout(async () => {
+      const result = await this.stopTyping({
         conversationId,
         userId,
         socketId,
-        occurredAt: new Date(),
         reason: 'timeout'
       });
-
-      if (result.stoppedTyping && typeof onTimeout === 'function') {
-        onTimeout(result);
-      }
+      if (result.stoppedTyping && typeof onTimeout === 'function') onTimeout(result);
     }, effectiveTimeoutMs);
+    this.timers.set(`${socketId}:${conversationId}`, timer);
 
-    userEntry.timers.set(socketId, timer);
-    this.indexSocket(socketId, conversationId, userId);
+    if (!this.socketIndex.has(socketId)) this.socketIndex.set(socketId, new Map());
+    this.socketIndex.get(socketId).set(conversationId, userId);
 
     return {
-      snapshot: this.createSnapshot(conversationId),
+      snapshot: await this.createSnapshot(conversationId),
       startedTyping: !wasTyping,
       alreadyTyping: wasTyping
     };
   }
 
-  stopTyping({ conversationId, userId, socketId, occurredAt = new Date(), reason = 'manual' }) {
-    const conversationEntry = this.getConversationEntry(conversationId);
-
-    if (!conversationEntry) {
+  async stopTyping({ conversationId, userId, socketId, reason = 'manual' }) {
+    const key = this.getKey(conversationId);
+    const storedUserId = await this.redis.hGet(`${key}:users`, socketId);
+    if (!storedUserId || storedUserId !== userId) {
       return {
-        snapshot: this.createSnapshot(conversationId),
+        snapshot: await this.createSnapshot(conversationId),
         stoppedTyping: false,
         reason
       };
     }
 
-    const userEntry = conversationEntry.get(userId);
+    this.clearTimer(socketId, conversationId);
+    await this.redis.multi()
+      .zRem(key, socketId)
+      .hDel(`${key}:users`, socketId)
+      .exec();
 
-    if (!userEntry) {
-      return {
-        snapshot: this.createSnapshot(conversationId),
-        stoppedTyping: false,
-        reason
-      };
-    }
-
-    this.clearTimer(userEntry, socketId);
-    userEntry.socketIds.delete(socketId);
-    this.unindexSocket(socketId, conversationId);
-
-    if (userEntry.socketIds.size === 0) {
-      userEntry.lastActivityAt = occurredAt;
-      conversationEntry.delete(userId);
-      this.cleanupConversationIfEmpty(conversationId);
-
-      return {
-        snapshot: this.createSnapshot(conversationId),
-        stoppedTyping: true,
-        reason
-      };
-    }
-
-    userEntry.lastActivityAt = occurredAt;
+    const socketConversationMap = this.socketIndex.get(socketId);
+    socketConversationMap?.delete(conversationId);
+    if (socketConversationMap?.size === 0) this.socketIndex.delete(socketId);
 
     return {
-      snapshot: this.createSnapshot(conversationId),
-      stoppedTyping: false,
+      snapshot: await this.createSnapshot(conversationId),
+      stoppedTyping: true,
       reason
     };
   }
 
-  clearSocket(socketId) {
+  async clearSocket(socketId) {
     const socketConversationMap = this.socketIndex.get(socketId);
     const stoppedConversations = [];
+    if (!socketConversationMap) return stoppedConversations;
 
-    if (!socketConversationMap) {
-      return stoppedConversations;
-    }
-
-    for (const [conversationId, userId] of Array.from(socketConversationMap.entries())) {
-      const result = this.stopTyping({
+    for (const [conversationId, userId] of socketConversationMap.entries()) {
+      const result = await this.stopTyping({
         conversationId,
         userId,
         socketId,
-        occurredAt: new Date(),
         reason: 'disconnect'
       });
-
-      if (result.stoppedTyping) {
-        stoppedConversations.push({
-          conversationId,
-          snapshot: result.snapshot
-        });
-      }
+      if (result.stoppedTyping) stoppedConversations.push({ conversationId, snapshot: result.snapshot });
     }
 
     this.socketIndex.delete(socketId);

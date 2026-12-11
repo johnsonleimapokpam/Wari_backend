@@ -77,7 +77,7 @@ const registerTypingHandlers = (socket, io) => {
       const { conversationId } = validatePayload(payload);
       await ensureConversationAccess(socket, conversationId);
 
-      const result = typingService.startTyping({
+      const result = await typingService.startTyping({
         conversationId,
         userId: socket.data.user.id,
         socketId: socket.id,
@@ -113,7 +113,7 @@ const registerTypingHandlers = (socket, io) => {
       const { conversationId } = validatePayload(payload);
       await ensureConversationAccess(socket, conversationId);
 
-      const result = typingService.stopTyping({
+      const result = await typingService.stopTyping({
         conversationId,
         userId: socket.data.user.id,
         socketId: socket.id,
@@ -139,8 +139,8 @@ const registerTypingHandlers = (socket, io) => {
     }
   });
 
-  socket.on('disconnect', () => {
-    const stoppedConversations = typingService.clearSocket(socket.id);
+  socket.on('disconnect', async () => {
+    const stoppedConversations = await typingService.clearSocket(socket.id);
 
     for (const { conversationId } of stoppedConversations) {
       broadcastTypingStop(socket, io, conversationId);
